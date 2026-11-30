@@ -404,6 +404,7 @@ COMMITTEE_TYPE = 'The one-letter type code of the organization:\n\
         - Z national party non-federal account\n\
 '
 COMMITTEE_TYPE_EFILE = 'Box checked on Form 1 Line 5\n\
+[About committee_type and derived_committee_type](https://www.fec.gov/campaign-finance-data/derived-committee-type)\n\
         - A principal campaign committee\n\
         - B other authorized committee\n\
         - C single candidate independent expenditure-only committee\n\
