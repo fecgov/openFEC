@@ -139,7 +139,7 @@ class TestCalendarExport(ApiBaseTest):
         cal = Calendar.from_ical(resp.data)
         components = cal.subcomponents
         assert len(components) == 2
-        assert str(components[0]['CATEGORIES']) == 'election'
+        assert components[0]['CATEGORIES'].cats == ['election']
         timezone = pytz.timezone('US/Eastern')
         assert components[0]['DTSTART'].dt == datetime.date(self.year, 10, 1)
         assert components[1]['DTSTART'].dt == timezone.localize(
