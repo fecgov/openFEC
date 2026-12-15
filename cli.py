@@ -281,5 +281,15 @@ def slack_message_cli(message):
     manage.slack_message(message)
 
 
+@cli.command('export_parquet')
+@click.argument('table_name')
+@click.option('--transaction-period', 'transaction_periods', type=int, multiple=True,)
+@click.option('--output-dir', default=None,)
+@click.option('--limit', type=int, default=None,)
+@click.option('--all-transaction-periods', is_flag=True,)
+def export_parquet_cli(table_name, transaction_periods, output_dir, limit, all_transaction_periods):
+    manage.export_parquet(table_name, transaction_periods, output_dir, limit, all_transaction_periods)
+
+
 if __name__ == "__main__":
     cli()

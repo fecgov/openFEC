@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-
+import os
 import subprocess
 import networkx as nx
 import sqlalchemy as sa
@@ -11,6 +11,9 @@ from webservices.common.models import db
 from webservices.config import check_config
 from webservices.utils import post_to_slack
 from cli import logger
+from webservices.tasks import parquet_export
+from webservices.tasks.utils import get_redis_instance
+from redis.exceptions import LockError
 
 
 def refresh_materialized(concurrent=True):
@@ -469,3 +472,49 @@ def slack_message(message):
     run ./manage.py slack_message 'The message you want to post'
     """
     post_to_slack(message, "#bots")
+
+
+def export_parquet(table_name, transaction_periods=(), output_dir=None, limit=None, all_transaction_periods=False):
+    if table_name not in parquet_export.TABLES:
+        error_message = "Unknown table {}. Choose from {}".format(table_name, sorted(parquet_export.TABLES))
+    # elif limit and not output_dir:
+    #    error_message = "--limit can only be used with --output-dir"
+    elif bool(transaction_periods) == all_transaction_periods:
+        error_message = "Use either --transaction-period or --all-transaction-periods"
+    else:
+        error_message = None
+    if error_message:
+        logger.error(error_message)
+        raise ValueError(error_message)
+
+    lock = None
+    if output_dir:
+        output_dir = os.path.expanduser(output_dir)
+    else:
+        lock = get_redis_instance().lock(parquet_export.LOCK_NAME, timeout=parquet_export.LOCK_TIMEOUT)
+        if not lock.acquire(blocking=False):
+            error_message = "Another Parquet export is running. Try again when it finishes."
+            logger.error(error_message)
+            raise RuntimeError(error_message)
+
+    results = []
+    try:
+        with db.engine.connect() as connection:
+            if all_transaction_periods:
+                transaction_periods = parquet_export.get_transaction_periods()
+            for transaction_period in transaction_periods:
+                logger.info("Exporting {} transaction period {} to Parquet...".format(table_name, transaction_period))
+                result = parquet_export.export_transaction_period(
+                    connection, table_name, transaction_period, output_dir, limit)
+                logger.info("Exported {} transaction period {}: {} rows in {} files, {} MB, {} seconds.".format(
+                    table_name, transaction_period, result["rows"], result["files"], result["mb"], result["seconds"]))
+                results.append(result)
+                if lock:
+                    lock.reacquire()
+    finally:
+        if lock:
+            try:
+                lock.release()
+            except LockError:
+                logger.warning("The Parquet export lock had already expired.")
+    return results
