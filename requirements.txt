@@ -18,6 +18,7 @@ prance[osv]==23.6.21.0
 pre-commit==4.7.0 #client-side hook triggered by operations like git commit
 psycopg2-binary==2.9.1
 python-dateutil==2.8.1
+pyarrow==26.0.1
 python-dotenv>=0.20.0 # Sets variable defaults in .flaskenv file
 requests==2.32.4
 requests-aws4auth==1.0
