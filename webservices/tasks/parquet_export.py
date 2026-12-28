@@ -1,13 +1,16 @@
+
+import contextlib
 import datetime
 import json
 import logging
 import os
+import shutil
+import tempfile
 import threading
 import time
 
-import pyarrow as pa
-import pyarrow.csv as pa_csv
-import pyarrow.parquet as pq
+import duckdb
+import s3fs
 import sqlalchemy as sa
 from smart_open import open as smart_open
 from sqlalchemy.dialects.postgresql import TSVECTOR
@@ -24,14 +27,14 @@ logger = logging.getLogger(__name__)
 PARQUET_PREFIX = "bulk-downloads/data-dump/parquet"
 SCHEMA_VERSION = 1
 
-# Bytes of CSV parsed at a time (roughly 30-50 thousand rows).
-READ_BLOCK_SIZE = 16 * 1024 * 1024
-# Rows held in memory and written together as one Parquet row group.
+# Rows written together as one Parquet row group. DuckDB rounds this to its own
+# chunk size, so row groups come out a little over or under.
 ROW_GROUP_SIZE = 250000
-# Start a new file after this many rows.
-ROWS_PER_FILE = 5000000
+# Start a new file after this many row groups, about 5 million rows.
+ROW_GROUPS_PER_FILE = 20
+# Threads DuckDB uses to parse and compress. More threads use more memory.
+DUCKDB_THREADS = 4
 
-# The first two-year transaction period is 1975-1976.
 FIRST_TRANSACTION_PERIOD = 1976
 
 LOCK_NAME = "parquet-export"
@@ -57,28 +60,23 @@ def get_columns(table_name):
     return columns
 
 
-def get_arrow_type(column_type):
+def get_column_type(column_type):
     if isinstance(column_type, sa.Boolean):
-        return pa.bool_()
+        return "BOOLEAN", "bool"
     if isinstance(column_type, sa.SmallInteger):
-        return pa.int16()
+        return "SMALLINT", "int16"
     if isinstance(column_type, (sa.Integer, sa.BigInteger)):
-        return pa.int64()
+        return "BIGINT", "int64"
     if isinstance(column_type, sa.Numeric):
         precision = column_type.precision or 38
         scale = column_type.scale or 0
-        if precision > 38:
-            return pa.decimal256(precision, scale)
-        return pa.decimal128(precision, scale)
+        return "DECIMAL({},{})".format(precision, scale), "decimal128({}, {})".format(precision, scale)
     if isinstance(column_type, sa.DateTime):
-        return pa.timestamp("us")
+        return "TIMESTAMP", "timestamp[us]"
     if isinstance(column_type, sa.Date):
-        return pa.date32()
-    return pa.string()
-
-
-def get_arrow_schema(table_name):
-    return pa.schema([pa.field(name, get_arrow_type(column.type)) for name, column in get_columns(table_name)])
+        return "DATE", "date32[day]"
+    # IDs, zip codes and everything else stay text
+    return "VARCHAR", "string"
 
 
 def get_transaction_periods():
@@ -101,22 +99,15 @@ def open_file(path, mode):
     return open(path, mode, encoding="utf-8")
 
 
-def close_parquet_file(writer, file, row_group):
-    if row_group:
-        table = pa.Table.from_batches(row_group)
-        writer.write_table(table, row_group_size=table.num_rows)
-    writer.close()
-    size = file.tell()
-    file.close()
-    return size
-
-
 def get_transaction_period_query(table_name, transaction_period, limit=None):
     model = TABLES[table_name]["model"]
     selected = []
     for name, column in get_columns(table_name):
-        arrow_type = get_arrow_type(column.type)
-        if pa.types.is_date(arrow_type) or pa.types.is_timestamp(arrow_type) or pa.types.is_boolean(arrow_type):
+        # cast dates and timestamps so they come out of COPY in a format DuckDB
+        # reads without guessing. Numbers are left as they are: COPY writes them
+        # as plain digits, and the model's sizes don't always match the database
+        # (sub_id is Integer in the model but numeric(19) in the database).
+        if isinstance(column.type, (sa.Date, sa.DateTime)):
             column = sa.cast(column, column.type)
         selected.append(column.label(name))
     query = sa.select(*selected).where(model.two_year_transaction_period == transaction_period)
@@ -125,83 +116,115 @@ def get_transaction_period_query(table_name, transaction_period, limit=None):
     return query
 
 
-def copy_transaction_period(query, engine, output, errors):
+def copy_into_pipe(query, engine, pipe_path, errors):
     try:
-        with output:
+        # opening the pipe waits until the reader opens its end
+        with open(pipe_path, "wb") as output:
             download.copy_to(query, output, engine, format="csv")
+    except BrokenPipeError as error:
+        # DuckDB stopped reading, and its own error is the one raised
+        logger.warning("COPY stopped because DuckDB stopped reading the Parquet export pipe")
+        errors.append(error)
     except Exception as error:
+        logger.exception("COPY into the Parquet export pipe failed")
         errors.append(error)
 
 
-def read_csv(rows, schema):
-    return pa_csv.open_csv(
-        rows,
-        read_options=pa_csv.ReadOptions(column_names=schema.names, block_size=READ_BLOCK_SIZE),
-        parse_options=pa_csv.ParseOptions(newlines_in_values=True),
-        convert_options=pa_csv.ConvertOptions(
-            column_types=schema,
-            null_values=[""],
-            strings_can_be_null=True,
-            quoted_strings_can_be_null=False,
-            true_values=["t"],
-            false_values=["f"],
-        ),
+def wait_for_copy(copy_thread, pipe_path):
+    """Wait for the COPY thread to finish. If the reader stopped early, or never
+    opened the pipe, open and close its end, so COPY's next open or write fails
+    instead of waiting forever."""
+    copy_thread.join(timeout=1)
+    while copy_thread.is_alive():
+        os.close(os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK))
+        copy_thread.join(timeout=1)
+
+
+@contextlib.contextmanager
+def copy_to_pipe(query, engine):
+    """Run COPY in a thread, writing its CSV into a named pipe, and yield the pipe's path.
+    Raises COPY's error, if there was one, once the reader is done."""
+    pipe_folder = tempfile.mkdtemp()
+    pipe_path = os.path.join(pipe_folder, "rows.csv")
+    os.mkfifo(pipe_path)
+    errors = []
+    copy_thread = threading.Thread(target=copy_into_pipe, args=(query, engine, pipe_path, errors))
+    copy_thread.start()
+    try:
+        yield pipe_path
+    finally:
+        wait_for_copy(copy_thread, pipe_path)
+        shutil.rmtree(pipe_folder, ignore_errors=True)
+    if errors:
+        raise errors[0]
+
+
+def get_s3_filesystem():
+    """s3fs finds the AWS credentials the same way boto3 does."""
+    return s3fs.S3FileSystem(client_kwargs={"region_name": env.get_credential("AWS_DEFAULT_REGION")})
+
+
+def write_files(csv_path, table_name, folder):
+    """Read COPY's CSV from csv_path with DuckDB and write it into numbered Parquet files in folder.
+    Returns the name, row count and size of each file."""
+    columns = ", ".join(
+        "'{}': '{}'".format(name, get_column_type(column.type)[0]) for name, column in get_columns(table_name)
     )
-
-
-def write_files(rows, schema, folder):
-    files = []
-    if not rows.peek(1):
-        return files
-    file = writer = None
-    row_group = []
-    row_group_rows = 0
-    for batch in read_csv(rows, schema):
-        if batch.num_rows == 0:
-            continue
-        if writer is None or files[-1]["rows"] >= ROWS_PER_FILE:
-            if writer is not None:
-                files[-1]["bytes"] = close_parquet_file(writer, file, row_group)
-                row_group = []
-                row_group_rows = 0
-            name = "part-{:05d}.parquet".format(len(files))
-            file = open_file(join_path(folder, name), "wb")
-            writer = pq.ParquetWriter(file, schema, compression="zstd")
-            files.append({"name": name, "rows": 0})
-
-        row_group.append(batch)
-        row_group_rows += batch.num_rows
-        files[-1]["rows"] += batch.num_rows
-
-        if row_group_rows >= ROW_GROUP_SIZE:
-            writer.write_table(pa.Table.from_batches(row_group), row_group_size=row_group_rows)
-            row_group = []
-            row_group_rows = 0
-
-    if writer is not None:
-        files[-1]["bytes"] = close_parquet_file(writer, file, row_group)
-    return files
+    connection = duckdb.connect()
+    try:
+        connection.execute("SET threads = {}".format(DUCKDB_THREADS))
+        # DuckDB would otherwise download its own S3 extension; files go through s3fs instead
+        connection.execute("SET autoinstall_known_extensions = false")
+        connection.execute("SET autoload_known_extensions = false")
+        if folder.startswith("s3://"):
+            connection.register_filesystem(get_s3_filesystem())
+            # Each run writes to its own new staging folder, so there is nothing to
+            # replace. Without this option DuckDB lists the folder first, and s3fs
+            # reports a prefix with no files in it as not found.
+            overwrite = "OVERWRITE_OR_IGNORE true,"
+        else:
+            # DuckDB creates the folder but not its parents
+            os.makedirs(os.path.dirname(folder.rstrip("/\\")), exist_ok=True)
+            # remove the files of an earlier export of this transaction period
+            overwrite = "OVERWRITE true,"
+        # The line ending is set because DuckDB can't detect it from a pipe, and
+        # memos contain \r\n. allow_quoted_nulls = false keeps empty strings ("")
+        # apart from NULL (nothing). Booleans come out of COPY as t and f, which
+        # DuckDB reads as they are.
+        result = connection.execute("""
+            COPY (
+                SELECT * FROM read_csv(
+                    '{csv_path}', header = false, auto_detect = false, columns = {{{columns}}},
+                    delim = ',', quote = '"', escape = '"', new_line = '\\n', allow_quoted_nulls = false
+                )
+            ) TO '{folder}' (
+                FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {row_group_size},
+                ROW_GROUPS_PER_FILE {row_groups_per_file}, FILENAME_PATTERN 'part-{{i}}',
+                {overwrite} RETURN_STATS true
+            )
+        """.format(csv_path=csv_path, columns=columns, folder=folder, row_group_size=ROW_GROUP_SIZE,
+                   row_groups_per_file=ROW_GROUPS_PER_FILE, overwrite=overwrite))
+        names = [description[0] for description in result.description]
+        stats = [dict(zip(names, row)) for row in result.fetchall()]
+    finally:
+        connection.close()
+    files = [
+        {"name": os.path.basename(f["filename"]), "rows": f["count"], "bytes": f["file_size_bytes"]}
+        for f in stats
+    ]
+    return sorted(files, key=lambda f: int(f["name"][len("part-"):-len(".parquet")]))
 
 
 def write_transaction_period(connection, table_name, transaction_period, folder, limit=None):
+    """Export one transaction period from the database into numbered Parquet files in folder."""
     query = get_transaction_period_query(table_name, transaction_period, limit)
-    read_end, write_end = os.pipe()
-    errors = []
-    copy_thread = threading.Thread(
-        target=copy_transaction_period, args=(query, connection.engine, os.fdopen(write_end, "wb"), errors)
-    )
-    copy_thread.start()
-    try:
-        with os.fdopen(read_end, "rb") as rows:
-            files = write_files(rows, get_arrow_schema(table_name), folder)
-    finally:
-        copy_thread.join()
-    if errors:
-        raise errors[0]
-    return files
+    with copy_to_pipe(query, connection.engine) as csv_path:
+        return write_files(csv_path, table_name, folder)
 
 
 def publish_files(bucket, staging_key, live_key, names):
+    """Copy the staged files over the live ones, then delete the live files
+    the new export no longer has and the staged copies."""
     client = task_utils.get_s3_client()
     for name in names:
         client.copy({"Bucket": bucket, "Key": staging_key + "/" + name}, bucket, live_key + "/" + name)
@@ -215,6 +238,7 @@ def publish_files(bucket, staging_key, live_key, names):
 
 
 def update_manifest(root, table_name, transaction_period, files):
+    """Record one transaction period's files in manifest.json, keeping the other transaction periods."""
     path = join_path(root, "manifest.json")
     try:
         with open_file(path, "r") as manifest_file:
@@ -226,7 +250,9 @@ def update_manifest(root, table_name, transaction_period, files):
     manifest["schema_version"] = SCHEMA_VERSION
     manifest["generated_at"] = now
     table = manifest.setdefault("tables", {}).setdefault(table_name, {})
-    table["columns"] = [{"name": field.name, "type": str(field.type)} for field in get_arrow_schema(table_name)]
+    table["columns"] = [
+        {"name": name, "type": get_column_type(column.type)[1]} for name, column in get_columns(table_name)
+    ]
     table.setdefault("transaction_periods", {})[str(transaction_period)] = {
         "rows": sum(f["rows"] for f in files),
         "exported_at": now,
@@ -244,6 +270,13 @@ def update_manifest(root, table_name, transaction_period, files):
 
 
 def export_transaction_period(connection, table_name, transaction_period, output_dir=None, limit=None):
+    """Export one transaction period and record it in the manifest.
+
+    Without output_dir, the files are written to a staging folder in the public
+    bucket and only copied into place once they are all written, so people never
+    download a half-written transaction period. With output_dir, they are written
+    straight to that local folder.
+    """
     start = time.time()
     folder = "two_year_transaction_period_{}".format(transaction_period)
     if output_dir:
