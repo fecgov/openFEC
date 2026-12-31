@@ -57,14 +57,21 @@ class ScheduleDView(ApiResource):
         ('creditor_debtor_name', models.ScheduleD.creditor_debtor_name_text),
     ]
 
+    sort_option = [
+            'coverage_end_date',
+            'sub_id',
+    ]
+
     @property
     def args(self):
         return utils.extend(
-            args.schedule_d,
             args.paging,
-            args.make_sort_args(
-                default='-coverage_end_date',
-            )
+            args.schedule_d,
+            args.make_multi_sort_args
+            (
+                default=["-coverage_end_date", "-sub_id"],
+                validator=args.SortMultiOptionValidator(self.sort_option),
+            ),
         )
 
     def build_query(self, **kwargs):
