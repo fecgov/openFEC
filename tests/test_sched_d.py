@@ -39,7 +39,7 @@ class TestScheduleDView(ApiBaseTest):
             api.url_for(ScheduleDView, creditor_debtor_name='OFFICE')
         )
         self.assertEqual(len(results), 2)
-        self.assertEqual(results[0]['creditor_debtor_name'], 'OFFICE MAX')
+        self.assertEqual(results[1]['creditor_debtor_name'], 'OFFICE MAX')
 
     def test_filter_match_field(self):
         names = ['DUES', 'PRINTING', 'ENTERTAINMENT']
@@ -186,6 +186,17 @@ class TestScheduleDView(ApiBaseTest):
             factories.ScheduleDViewFactory(sub_id=2),
         ]
         results = self._results(api.url_for(ScheduleDView, sort=['-sub_id']))
+        self.assertEqual(results[0]['sub_id'], '2')
+        self.assertEqual(results[1]['sub_id'], '1')
+
+    def test_multi_sort_coverage_end_date_and_sub_id(self):
+        # Sort first by coverage_end_date, then by sub_id
+        # For rows with the same coverage_end_date, sort sub_id in descending order.
+        [
+            factories.ScheduleDViewFactory(sub_id=1, coverage_end_date='2017-01-01'),
+            factories.ScheduleDViewFactory(sub_id=2, coverage_end_date='2017-01-01'),
+        ]
+        results = self._results(api.url_for(ScheduleDView, sort=['-coverage_end_date', '-sub_id']))
         self.assertEqual(results[0]['sub_id'], '2')
         self.assertEqual(results[1]['sub_id'], '1')
 
